@@ -64,7 +64,6 @@ export default function CloneView({ chats, selectedChat, onClose }) {
       start: mode === 'all' ? null : idFromLink(start),
       end: mode === 'range' ? idFromLink(end) : null,
       types, fallback, authorized,
-      mode: 'forward',
     });
   };
 
