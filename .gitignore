@@ -1,0 +1,11 @@
+
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+clone-data/
+*.session
+*.session-journal
+*.log
+cookies.txt
