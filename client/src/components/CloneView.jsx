@@ -23,6 +23,7 @@ export default function CloneView({ chats, selectedChat, onClose }) {
   const [end, setEnd] = useState('');
   const [topic, setTopic] = useState('');
   const [types, setTypes] = useState(ALL_TYPES);
+  const [transferMode, setTransferMode] = useState('forward');
   const [dropAuthor, setDropAuthor] = useState(true);
   const [fallback, setFallback] = useState(true);
   const [authorized, setAuthorized] = useState(false);
@@ -52,18 +53,15 @@ export default function CloneView({ chats, selectedChat, onClose }) {
   const title = (id) => (id === 'me' ? 'Saved Messages' : chats.find((c) => String(c.id) === String(id))?.title || id);
 
   const start_ = () => {
-    // The current single-chat backend accepts source/start/end, not a v2 items array.
-    // Do not silently expand a topic or playlist into a whole-chat transfer.
-    if (inputMode === 'links' || topic || destTopic) {
-      setError('The installed backend supports single-chat transfers without topic IDs. Use Pick chat and leave topic IDs empty.');
-      return;
-    }
+    const base = { destination, destTopic: destTopic || null, types, mode: transferMode, dropAuthor, fallback: transferMode === 'forward' && fallback, authorized };
+    if (inputMode === 'links') return act('/api/clone/jobs', { ...base, links });
     return act('/api/clone/jobs', {
-      source: String(source),
-      destination: String(destination),
-      start: mode === 'all' ? null : idFromLink(start),
-      end: mode === 'range' ? idFromLink(end) : null,
-      types, fallback, authorized,
+      ...base,
+      items: [{
+        chat: source, topic: topic || null,
+        start: mode === 'all' ? null : idFromLink(start),
+        end: mode === 'range' ? idFromLink(end) : null,
+      }],
     });
   };
 
@@ -115,12 +113,20 @@ export default function CloneView({ chats, selectedChat, onClose }) {
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 12 }}>
           {ALL_TYPES.map((t) => <label key={t}><input type="checkbox" checked={types.includes(t)} onChange={(e) => setTypes((old) => (e.target.checked ? [...old, t] : old.filter((x) => x !== t)))} />{t}</label>)}
         </div>
-        <label style={field}><span><input type="checkbox" checked={dropAuthor} onChange={(e) => setDropAuthor(e.target.checked)} /> Hide "Forwarded from" header</span></label>
-        <label style={field}><span><input type="checkbox" checked={fallback} onChange={(e) => setFallback(e.target.checked)} /> Re-upload unrestricted media on explicit media errors</span></label>
+        <label style={field}>Transfer mode
+          <select style={box} value={transferMode} onChange={e => setTransferMode(e.target.value)}>
+            <option value="forward">Forward (server-side, fastest)</option>
+            <option value="reupload">Re-upload (authorized unrestricted media)</option>
+          </select>
+        </label>
+        {transferMode === 'forward' && <>
+          <label style={field}><span><input type="checkbox" checked={dropAuthor} onChange={(e) => setDropAuthor(e.target.checked)} /> Hide "Forwarded from" header</span></label>
+          <label style={field}><span><input type="checkbox" checked={fallback} onChange={(e) => setFallback(e.target.checked)} /> Re-upload unrestricted media on explicit media errors</span></label>
+        </>}
         <label style={field}><span><input type="checkbox" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} /> I have permission to copy this content.</span></label>
-        <p style={{ opacity: 0.75, fontSize: 13 }}>Server-side copy: nothing is downloaded or uploaded, 100 messages per request. Chats with "restrict saving content" enabled are not copied.</p>
+        <p style={{ opacity: 0.75, fontSize: 13 }}>{transferMode === 'forward' ? 'Server-side forwarding, up to 100 messages per request.' : 'Concurrent disk-backed downloads with ordered uploads and integrity validation.'} Protected sources and messages are not copied.</p>
 
-        <button className="btn" disabled={!canStart} onClick={start_}>Start cloning</button>
+        <button className="btn" disabled={!canStart} onClick={start_}>Start {transferMode === 'reupload' ? 're-upload' : 'forwarding'}</button>
         {error && <p role="alert">{error}</p>}
 
         <h3>Jobs</h3>
@@ -129,10 +135,12 @@ export default function CloneView({ chats, selectedChat, onClose }) {
           return (
             <article key={j.id} style={{ border: '1px solid #64748b', borderRadius: 10, padding: 12, marginTop: 10 }}>
               <strong>{jobTitle(j)}</strong>
-              <p>{j.status}{j.items?.length > 1 ? ` · link ${Math.min(j.rangeIdx + 1, j.items.length)}/${j.items.length}` : ''}</p>
+              <p>{j.status} · {j.mode || 'forward'}{j.items?.length > 1 ? ` · link ${Math.min(j.rangeIdx + 1, j.items.length)}/${j.items.length}` : ''}</p>
               <div style={{ height: 8, background: '#334155', borderRadius: 4, overflow: 'hidden' }}><div style={{ width: pct + '%', height: '100%', background: '#38bdf8' }} /></div>
               <p>{j.done}/{j.total || '?'} ({pct}%){j.status === 'running' && j.rate ? ` · ${j.rate.toFixed(0)} msg/s · ETA ${fmtEta(j.eta)}` : ''}</p>
               <p>Copied {j.forwarded} · Re-uploaded {j.uploaded} · Skipped {j.skipped}{j.protectedSkipped ? ` (${j.protectedSkipped} protected)` : ''}</p>
+              {j.status === 'running' && j.fileProgress && <p style={{overflowWrap:'anywhere'}}>{j.fileProgress.phase === 'download' ? '↓' : '↑'} {j.fileProgress.name} · {j.fileProgress.total ? Math.min(100, Math.round(100*j.fileProgress.bytes/j.fileProgress.total))+'%' : Math.round(j.fileProgress.bytes/1024)+' KiB'}</p>}
+              {j.status === 'running' && j.mode === 'reupload' && <p>Aggregate payload: {j.metrics && Date.now()-j.metrics.updatedAt < 5000 ? `↓ ${(j.metrics.downloadBps/1024).toFixed(0)} KiB/s · ↑ ${(j.metrics.uploadBps/1024).toFixed(0)} KiB/s` : 'No recent sample'}</p>}
               {j.note && <p>{j.note}</p>}
               {j.error && <p>{j.error}</p>}
               {j.inflight?.length > 0 && j.status === 'paused' && <p>Delivery uncertain: check the destination before resuming.</p>}
