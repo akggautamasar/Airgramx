@@ -57,5 +57,27 @@ function job(extra={}){return Object.assign({id:'j'+Math.random(),owner:'1',item
  // 6) topic filter
  msgs=mk(50); for(let i=1;i<=50;i++) msgs[i].replyTo={forumTopic:true,replyToMsgId:i%2?7:9}; c=fakeClient(msgs); j=job({items:[{chat:'-1001',topic:7,start:1,end:50}]});
  await T.runRange(c,j,j.items[0],dst,dst,'1002'); assert.equal(c.sent.length,25); assert(c.sent.every(i=>i%2===1)); console.log('topic filter OK');
+ // 7) Explicit re-upload, concurrent preparation and ordered delivery.
+ msgs=mk(4); for(const m of Object.values(msgs)) m.media={document:{size:7,mimeType:'application/pdf',attributes:[{fileName:m.id+'.pdf'}]}};
+ msgs[2].noforwards=true;
+ c=fakeClient(msgs); j=job({mode:'reupload'}); let active=0, peak=0;
+ c.downloadMedia=async(m,o)=>{active++;peak=Math.max(peak,active);try{await new Promise(r=>setTimeout(r,20));await o.outputFile.write(Buffer.alloc(7,m.id));}finally{active--;}};
+ c.sendFile=async(d,o)=>{const buf=fs.readFileSync(o.file.path);assert.equal(buf.length,7);c.sent.push(buf[0]);o.progressCallback(1);};
+ await T.runRange(c,j,j.items[0],dst,dst,'1002');
+ assert.deepStrictEqual(c.sent,[1,3,4]);assert.equal(j.uploaded,3);assert.equal(j.protectedSkipped,1);assert.equal(j.cursor,4);assert(peak>1&&peak<=3);
+ assert.equal(fs.readdirSync(process.env.CLONE_DATA_DIR).filter(f=>f.startsWith('transfer-')).length,0);
+ console.log('reupload ordered, bounded and protected message skipped OK');
+ // 8) Protected source refused even in explicit re-upload mode.
+ c=fakeClient(msgs); c.getEntity=async()=>({id:'1',className:'Channel',noforwards:true}); j=job({mode:'reupload'});
+ await assert.rejects(()=>T.runRange(c,j,j.items[0],dst,dst,'1002'),/protected content/);
+ assert.equal(c.sent.length,0);
+ // 9) Incomplete media cannot be sent and has no uncertain delivery marker.
+ c=fakeClient(mk(1));j=job({mode:'reupload'});const m={id:1,className:'Message',media:{document:{size:7,mimeType:'application/pdf'}}};
+ c.downloadMedia=async(m,o)=>{await o.outputFile.write(Buffer.alloc(3));};
+ await assert.rejects(()=>T.reuploadGroup(c,j,dst,[m]),/Incomplete media download/);
+ assert.deepStrictEqual(j.inflight,[]);assert.equal(j.cursor,0);
+ assert.equal(fs.readdirSync(process.env.CLONE_DATA_DIR).filter(f=>f.startsWith('transfer-')).length,0);
+ console.log('protected source and incomplete media rejected OK');
+ fs.rmSync(process.env.CLONE_DATA_DIR,{recursive:true,force:true});
  process.exit(0);
 })().catch(e=>{console.error('FAIL',e);process.exit(1)});
