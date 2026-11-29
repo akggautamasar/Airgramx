@@ -888,6 +888,6 @@ if (fs.existsSync(clientDist)) {
   });
 }
 
-app.listen(PORT, () => {
+app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`🚀 AirGram Web server listening on http://localhost:${PORT}`);
 });
