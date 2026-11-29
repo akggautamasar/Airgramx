@@ -78,6 +78,29 @@ function job(extra={}){return Object.assign({id:'j'+Math.random(),owner:'1',item
  assert.deepStrictEqual(j.inflight,[]);assert.equal(j.cursor,0);
  assert.equal(fs.readdirSync(process.env.CLONE_DATA_DIR).filter(f=>f.startsWith('transfer-')).length,0);
  console.log('protected source and incomplete media rejected OK');
+ // 10) Bounded safe-read retry and protection rejection.
+ j=job(); let tries=0;
+ assert.equal(await T.retryRead(j,async()=>{if(++tries===1)throw new Error('ECONNRESET');return 17;},async()=>{}),17);
+ assert.equal(tries,2);
+ tries=0; await assert.rejects(()=>T.retryRead(j,async()=>{tries++;throw new Error('Protected content');},async()=>{}),/Protected content/);assert.equal(tries,1);
+ // 11) Skip genuinely empty text, then stop on uncertain send without advancing.
+ j=job({mode:'reupload'});c=fakeClient(mk(3));let sends=0;
+ c.sendMessage=async()=>{sends++;throw new Error('ECONNRESET');};
+ await assert.rejects(()=>T.reuploadGroup(c,j,dst,[{id:1,message:''},{id:2,message:'hello'},{id:3,message:'next'}]),/ECONNRESET/);
+ assert.equal(j.cursor,1);assert.equal(j.skipped,1);assert.deepStrictEqual(j.inflight,[2]);assert.equal(sends,1);
+ // 12) Explicit empty-message rejection allows retry of same message.
+ j=job({mode:'reupload'});c.sendMessage=async()=>{throw new Error('MESSAGE_EMPTY');};
+ await assert.rejects(()=>T.reuploadGroup(c,j,dst,[{id:1,message:'hello'}]),/MESSAGE_EMPTY/);
+ assert.equal(j.cursor,0);assert.deepStrictEqual(j.inflight,[]);
+ // 13) Restart recovery preserves manual pause and uncertain delivery.
+ const cases=[{id:'recover-safe',status:'running',cursor:193,inflight:[]},{id:'recover-uncertain',status:'running',cursor:193,inflight:[194]},{id:'recover-manual',status:'paused',cursor:193,inflight:[]}];
+ for(const x of cases)fs.writeFileSync(process.env.CLONE_DATA_DIR+'/'+x.id+'.json',JSON.stringify(x));
+ T.load();
+ assert.equal(T.jobs.get('recover-safe').recoverOnLogin,true);
+ assert.equal(T.jobs.get('recover-safe').cursor,193);
+ assert.equal(T.jobs.get('recover-uncertain').recoverOnLogin,false);
+ assert.notEqual(T.jobs.get('recover-manual').recoverOnLogin,true);
+ console.log('safe read retry, empty text, uncertain delivery and restart checkpoint tests OK');
  fs.rmSync(process.env.CLONE_DATA_DIR,{recursive:true,force:true});
  process.exit(0);
 })().catch(e=>{console.error('FAIL',e);process.exit(1)});
