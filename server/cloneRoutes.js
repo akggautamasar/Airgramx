@@ -1,52 +1,71 @@
-'use strict';
-/*
- * AirGram Cloner v2
+/**
+ * AirGram Fast Cloner — AirSaver-inspired high-throughput engine
  *
- * Fast path (what makes it fast):
- *   - messages.forwardMessages with up to 100 ids per call, server-side: nothing is
- *     downloaded or uploaded, so speed is limited only by Telegram's API rate.
- *   - dropAuthor=true by default (clean copies, no "Forwarded from" header).
- *   - message lookup is pipelined: the next CLONE_PREFETCH chunks of 200 ids are being
- *     fetched while the current chunk is being forwarded.
- *   - automatic FLOOD_WAIT / SLOWMODE handling with adaptive pacing (no manual restarts).
- *   - jobs queue: several users clone in parallel (CLONE_MAX_JOBS), one job per user.
+ * Modes:
+ *   forward  — batch forwardMessages (fastest for unrestricted chats)
+ *   reupload — download + re-upload pipeline (works for restricted content
+ *              the logged-in user can view; preserves captions/entities)
  *
- * Features: whole chat / id range / single link / playlist of many links, forum topics
- * (source and destination), type filters, resumable checkpoints, pause/resume/cancel,
- * live speed + ETA.
- *
- * Content protection ("restrict saving content") is respected: protected sources and
- * protected messages are never copied.
+ * Speed phases (reupload):
+ *   1. Parallel downloads (PARALLEL_FILES) with DC warm-up
+ *   2. In-memory transfer for files ≤ INMEM_THRESHOLD (skip disk)
+ *   3. Pipelined ordered upload while downloads continue
+ *   4. Tunable GramJS workers for multi-connection transfers
  */
+
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const bigInt = require('big-integer');
-const { Api, utils } = require('telegram');
-const { generateRandomBigInt } = require('telegram/Helpers');
 const { CustomFile } = require('telegram/client/uploads');
-const { parseRef, parsePlaylist, parseLine, MAX_ID } = require('./cloneLinks');
 
 const root = path.resolve(process.env.CLONE_DATA_DIR || 'clone-data');
-const MAX_JOBS = Math.max(1, Number(process.env.CLONE_MAX_JOBS || 3));
-const PER_USER = Math.max(1, Number(process.env.CLONE_PER_USER || 1));
-const PREFETCH = Math.max(1, Number(process.env.CLONE_PREFETCH || 3));
-const MAX_AUTO_WAIT = Number(process.env.CLONE_MAX_AUTO_WAIT || 300); // seconds
-const FETCH = 200;   // ids per getMessages call
-const FWD = 100;     // Telegram hard limit per forwardMessages call
-const ALL_TYPES = ['photo', 'video', 'audio', 'pdf', 'document', 'text', 'other'];
+
+// ── Tunables (env-overridable, AirSaver-style defaults) ─────────────────────
+const PARALLEL_FILES = Math.max(1, Math.min(16, Math.floor(Number(process.env.CLONE_PARALLEL) || 4)));
+const FAST_UNRESTRICTED = process.env.CLONE_FAST_UNRESTRICTED !== '0';
+const INMEM_THRESHOLD = Math.max(1, Number(process.env.CLONE_INMEM_MB || 200)) * 1024 * 1024;
+const MAX_FILE_MB = Math.max(1, Number(process.env.CLONE_MAX_FILE_MB || 2048));
+const FORWARD_BATCH = Math.max(1, Number(process.env.CLONE_FORWARD_BATCH || 50));
+// downloadMedia in GramJS 2.26.x does not accept a workers option.
+const UL_WORKERS = Math.max(1, Number(process.env.CLONE_UL_WORKERS || 8));
+const FLOOD_BASE_MS = Math.max(500, Number(process.env.CLONE_FLOOD_BASE_MS || 1500));
 
 const jobs = new Map();
-const sessions = new Map(); // jobId -> session (runtime only, never persisted)
-const active = new Set();
-const pace = new Map();     // destination key -> { delay, ok }
+const running = new Set();
+const rateWindows = new WeakMap();
 
-const RESTRICTED = /CHAT_FORWARDS_RESTRICTED|protected content/i;
-const MEDIA_ERR = /FILE_REFERENCE_EXPIRED|MEDIA_EMPTY|MEDIA_INVALID/;
-const DEFINITE = /CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|PEER_ID_INVALID|MESSAGE_ID_INVALID|TOPIC_CLOSED|TOPIC_DELETED|CHANNEL_PRIVATE|CHAT_SEND_.*FORBIDDEN/;
+const peer = (id) => (id === 'me' ? id : bigInt(id));
+const errorText = (e) => String(e?.errorMessage || e?.message || e);
 
-const errorText = (e) => String(e.errorMessage || e.message || e);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Track aggregate payload progress independently of the most recent file callback.
+function trackProgress(j, direction) {
+  let previous = 0;
+  return (value) => {
+    const bytes = Math.max(0, Number(value) || 0);
+    const delta = bytes >= previous ? bytes - previous : bytes;
+    previous = bytes;
+    const now = Date.now();
+    let window = rateWindows.get(j);
+    if (!window) {
+      window = { start: now, download: 0, upload: 0 };
+      rateWindows.set(j, window);
+    }
+    window[direction] += delta;
+    const elapsed = (now - window.start) / 1000;
+    if (elapsed >= 1) {
+      j.metrics = {
+        downloadBps: Math.round(window.download / elapsed),
+        uploadBps: Math.round(window.upload / elapsed),
+        updatedAt: now,
+      };
+      window.start = now;
+      window.download = 0;
+      window.upload = 0;
+    }
+    return bytes;
+  };
+}
 
 function save(j) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -57,16 +76,14 @@ function save(j) {
 
 function load() {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  for (const f of fs.readdirSync(root).filter((f) => f.endsWith('.json'))) {
+  for (const f of fs.readdirSync(root).filter((x) => x.endsWith('.json'))) {
     try {
       const j = JSON.parse(fs.readFileSync(path.join(root, f), 'utf8'));
-      if (!j.items) { // v1 checkpoint -> v2 shape
-        j.items = [{ chat: j.source, topic: null, start: j.start, end: j.requestedEnd ?? null, last: j.end }];
-        j.rangeIdx = 0; j.done = j.done || 0; j.failed = j.failed || 0; j.dropAuthor = true; j.destTopic = null;
-      }
       if (j.status === 'running' || j.status === 'queued') j.status = 'paused';
       jobs.set(j.id, j);
-    } catch (e) { console.error('Clone checkpoint unreadable', f); }
+    } catch (e) {
+      console.error('Clone checkpoint unreadable', f, e.message);
+    }
   }
 }
 
@@ -74,289 +91,555 @@ function kind(m) {
   if (m.media?.photo) return 'photo';
   const d = m.media?.document;
   const mime = d?.mimeType || '';
-  if (d) return mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : 'document';
+  if (d) {
+    if (mime.startsWith('video/')) return 'video';
+    if (mime.startsWith('audio/')) return 'audio';
+    if (mime === 'application/pdf') return 'pdf';
+    return 'document';
+  }
   return m.media && m.media.className !== 'MessageMediaWebPage' ? 'other' : 'text';
 }
 
-function inTopic(m, topic) {
-  const r = m.replyTo;
-  if (topic === 1) return !r || !r.forumTopic || r.replyToTopId === 1 || r.replyToMsgId === 1;
-  return m.id === topic || r?.replyToTopId === topic || (r?.forumTopic && r?.replyToMsgId === topic);
+function parseId(v) {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 2147483646) throw new Error('Invalid message ID');
+  return n;
 }
 
-function floodSeconds(e) {
-  if (e && typeof e.seconds === 'number') return e.seconds;
-  const m = /(?:FLOOD_WAIT|SLOWMODE_WAIT|FLOOD_PREMIUM_WAIT)_?(\d+)/.exec(errorText(e));
-  return m ? Number(m[1]) : null;
+function fileNameOf(m) {
+  const attrs = m.media?.document?.attributes || [];
+  const named = attrs.find((a) => a.fileName);
+  if (named?.fileName) return path.basename(named.fileName);
+  if (m.media?.photo) return `photo-${m.id}.jpg`;
+  const mime = m.media?.document?.mimeType || '';
+  const ext =
+    mime.includes('video') ? '.mp4' :
+    mime.includes('audio') ? '.mp3' :
+    mime.includes('pdf') ? '.pdf' : '';
+  return `file-${m.id}${ext}`;
 }
 
-// Sleep in short slices so pause/cancel stay responsive during long flood waits.
-async function waitRunning(j, ms) {
-  const end = Date.now() + ms;
-  while (Date.now() < end && j.status === 'running') await sleep(Math.min(500, end - Date.now()));
+function mediaSize(m) {
+  if (m.media?.document?.size != null) return Number(m.media.document.size);
+  if (m.media?.photo) {
+    const sizes = m.media.photo.sizes || [];
+    const best = sizes[sizes.length - 1];
+    return Number(best?.size || 0);
+  }
+  return 0;
 }
 
-// Runs fn(); on FLOOD_WAIT sleeps and retries (a flood rejection means nothing was sent,
-// so retrying is safe). Also adapts pacing per destination to avoid the next flood wait.
-async function withFlood(j, key, fn) {
-  const p = pace.get(key) || { delay: 0, ok: 0 };
-  pace.set(key, p);
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function withFloodRetry(fn, j, label = 'op') {
+  let attempt = 0;
   for (;;) {
-    if (j.status !== 'running') throw Object.assign(new Error('STOPPED'), { stopped: true });
-    if (p.delay) await waitRunning(j, p.delay);
+    if (j.status !== 'running') throw new Error('Job paused or cancelled');
     try {
-      const r = await fn();
-      if (++p.ok >= 20) { p.ok = 0; p.delay = p.delay < 60 ? 0 : p.delay * 0.7; }
-      j.note = '';
-      return r;
+      return await fn();
     } catch (e) {
-      const sec = floodSeconds(e);
-      if (sec == null) throw e;
-      p.ok = 0; p.delay = Math.min(Math.max(p.delay * 1.5, 300), 5000);
-      if (sec > MAX_AUTO_WAIT) { j.note = ''; throw Object.assign(e, { longWait: sec }); }
-      j.note = `Telegram rate limit: waiting ${sec}s`;
-      j.waitUntil = Date.now() + sec * 1000;
-      await waitRunning(j, (sec + Math.max(1, Math.ceil(sec * 0.1))) * 1000);
+      const err = errorText(e);
+      const waitMatch = err.match(/FLOOD_WAIT[_OF_]*\s*(\d+)/i) || err.match(/wait of (\d+)/i);
+      if (waitMatch) {
+        const sec = Number(waitMatch[1]) || 5;
+        if (sec > 120) throw e; // pause rather than retry before Telegram permits
+        const ms = sec * 1000 + FLOOD_BASE_MS;
+        j.progress = { ...(j.progress || {}), floodWait: sec, note: `Flood wait ${sec}s (${label})` };
+        save(j);
+        await sleep(ms);
+        j.progress = { ...(j.progress || {}), floodWait: 0, note: '' };
+        save(j);
+        attempt++;
+        if (attempt > 8) throw e;
+        continue;
+      }
+      throw e;
     }
   }
 }
 
-const peerOf = (id) => (id === 'me' ? 'me' : /^-?\d+$/.test(String(id)) ? bigInt(String(id)) : String(id));
-
-async function resolveEntity(c, ref) {
-  try { return await c.getEntity(peerOf(ref)); }
-  catch (e) { throw new Error(`Cannot access ${ref}: your account must be a member of that chat (${errorText(e)})`); }
-}
-
-const peerKey = (ent) => {
-  try { return String(utils.getPeerId(ent)); } catch (e) { return `${ent.className}:${ent.id}`; }
-};
-
-function recomputeTotal(j) {
-  let t = 0;
-  for (const it of j.items) {
-    const end = it.last ?? it.end;
-    if (end != null) t += Math.max(0, end - (it.start || 1) + 1);
-  }
-  j.total = t;
-}
-
-function tick(j, slots) {
-  const now = Date.now();
-  j.done += slots;
-  const dt = (now - (j.lastTick || j.runStart || now)) / 1000;
-  if (dt > 0) {
-    const inst = slots / dt;
-    j.rate = j.rate ? 0.7 * j.rate + 0.3 * inst : inst;
-  }
-  j.lastTick = now;
-  j.eta = j.rate > 0 && j.total ? Math.round(Math.max(0, j.total - j.done) / j.rate) : null;
-}
-
-// Pipelined chunk producer: keeps PREFETCH getMessages calls in flight.
-async function* chunks(c, j, src, from, to) {
-  const queue = [];
-  let next = from;
-  const launch = () => {
-    if (next > to) return;
-    const hi = Math.min(next + FETCH - 1, to);
-    const ids = Array.from({ length: hi - next + 1 }, (_, i) => next + i);
-    const p = withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { ids }));
-    p.catch(() => {}); // avoid unhandled rejection if the job stops early
-    queue.push({ hi, p });
-    next = hi + 1;
+// Validation diagnostics are intentionally read-only: a mismatch still pauses the job.
+function downloadValidationError(m, expected, actual, storage, reason) {
+  const failure = {
+    stage: 'download-validation',
+    msgId: m.id,
+    expectedBytes: Number.isFinite(expected) && expected > 0 ? expected : null,
+    actualBytes: Number.isFinite(actual) ? actual : null,
+    storage,
+    reason,
   };
-  for (let i = 0; i < PREFETCH; i++) launch();
-  while (queue.length) {
-    const { hi, p } = queue.shift();
-    launch();
-    yield { msgs: await p, hi };
+  const e = new Error(
+    'Download validation failed (message ' + failure.msgId + ', ' + storage +
+    '): ' + reason + '; expected ' + (failure.expectedBytes ?? 'unknown') +
+    ' bytes, actual ' + (failure.actualBytes ?? 'unknown') + ' bytes'
+  );
+  e.transferFailure = failure;
+  return e;
+}
+
+// GramJS accepts a writer whose write() result is awaited. Own the file
+// descriptor ourselves so validation never races buffered stream writes.
+async function writeMediaFile(client, m, file, onProgress, fast = false) {
+  const handle = await fs.promises.open(file, 'w', 0o600);
+  let count = 0;
+  try {
+    const writer = {
+      async write(chunk) {
+        if (!Buffer.isBuffer(chunk)) throw new Error('Invalid downloaded chunk');
+        if (count + chunk.length > MAX_FILE_MB * 1024 * 1024) throw new Error('File exceeds configured size limit');
+        let offset = 0;
+        while (offset < chunk.length) {
+          const result = await handle.write(chunk, offset, chunk.length - offset, count + offset);
+          if (!result.bytesWritten) throw new Error('Zero-byte disk write');
+          offset += result.bytesWritten;
+        }
+        count += chunk.length;
+      },
+    };
+    if (fast) {
+      const size = mediaSize(m);
+      for await (const chunk of client.iterDownload({
+        file: m.media,
+        fileSize: bigInt(size),
+        requestSize: 512 * 1024,
+        chunkSize: 512 * 1024,
+      })) {
+        if (count + chunk.length > size) throw new Error('Download exceeds document size');
+        await writer.write(chunk);
+        onProgress(count, size);
+      }
+    } else {
+      await client.downloadMedia(m, { outputFile: writer, progressCallback: onProgress });
+    }
+  } finally {
+    await handle.close();
   }
+  return count;
 }
 
-async function forwardIds(c, j, srcInput, dstInput, ids) {
-  return c.invoke(new Api.messages.ForwardMessages({
-    fromPeer: srcInput,
-    toPeer: dstInput,
-    id: ids,
-    randomId: ids.map(() => generateRandomBigInt()),
-    dropAuthor: j.dropAuthor !== false,
-    topMsgId: j.destTopic || undefined,
-  }));
-}
+async function downloadOne(client, m, j, unrestricted = false) {
+  const size = mediaSize(m);
+  if (size > MAX_FILE_MB * 1024 * 1024) {
+    throw new Error(`File exceeds ${MAX_FILE_MB} MiB limit (${Math.round(size / 1024 / 1024)} MiB)`);
+  }
 
-// Re-upload one message. Only used after explicit media errors and only for unprotected content.
-async function reupload(c, j, dstInput, m) {
-  if (m.noforwards) throw new Error('Protected content');
-  const size = Number(m.media?.document?.size || 0);
-  if (size > 512 * 1024 * 1024) throw new Error('Fallback file exceeds 512 MiB limit');
-  const dir = fs.mkdtempSync(path.join(root, 'transfer-'));
+  const fast = FAST_UNRESTRICTED && unrestricted && !m.noforwards &&
+    !!m.media?.document && Number.isSafeInteger(size) && size >= 1024 * 1024 &&
+    typeof client.iterDownload === 'function';
+  // Large unrestricted documents go directly to a validated disk file,
+  // avoiding a second copy into an upload backing file.
+  const useInmem = !fast && size > 0 && size <= INMEM_THRESHOLD;
+  const name = fileNameOf(m);
+  const started = Date.now();
+
+  const record = trackProgress(j, 'download');
+  const onProgress = (received, total) => {
+    if (j.status !== 'running') throw new Error('Job paused or cancelled');
+    received = record(received);
+    total = Number(total) || size;
+    const now = Date.now();
+    const elapsed = Math.max(1, (now - started) / 1000);
+    const speed = received / elapsed;
+    j.progress = {
+      ...(j.progress || {}),
+      phase: 'download',
+      msgId: m.id,
+      bytes: received,
+      total: total || size,
+      speed,
+      note: `↓ ${name}`,
+      ...(fast ? { requestKiB: 512 } : { requestKiB: null }),
+    };
+    if (!j._lastProg || now - j._lastProg > 800) {
+      j._lastProg = now;
+      save(j);
+    }
+  };
+
+  if (useInmem) {
+    const buf = await withFloodRetry(
+      () =>
+        client.downloadMedia(m, {
+          progressCallback: onProgress,
+        }),
+      j,
+      'download'
+    );
+    if (!Buffer.isBuffer(buf)) {
+      throw downloadValidationError(m, size, null, 'memory', 'result is not a Buffer');
+    }
+    const buffer = buf;
+    if (!buffer.length) throw downloadValidationError(m, size, 0, 'memory', 'empty buffer');
+    if (m.media?.document && size > 0 && buffer.length !== size) {
+      throw downloadValidationError(m, size, buffer.length, 'memory', 'document size mismatch');
+    }
+    return {
+      kind: 'buffer',
+      buffer,
+      name,
+      size: buffer.length,
+      caption: m.message || '',
+      entities: m.entities || [],
+      isDocument: !!m.media?.document,
+      msgId: m.id,
+    };
+  }
+
+  const dir = fs.mkdtempSync(path.join(root, 'xfer-'));
+  const file = path.join(dir, 'payload');
   try {
     if (fs.statfsSync) {
       const s = fs.statfsSync(root);
-      if (s.bavail * s.bsize < Math.max(size, 512 * 1024 * 1024) + 1024 * 1024 * 1024) throw new Error('Insufficient disk space');
+      const free = s.bavail * s.bsize;
+      if (free < Math.max(size, 64 * 1024 * 1024) + 512 * 1024 * 1024) {
+        throw new Error('Insufficient disk space for download');
+      }
     }
-    const name = path.basename(m.media?.document?.attributes?.find((a) => a.fileName)?.fileName || ('photo-' + m.id + '.jpg'));
-    const file = path.join(dir, name);
-    await c.downloadMedia(m, { outputFile: file });
-    const custom = new CustomFile(name, fs.statSync(file).size, file);
-    await c.sendFile(dstInput, {
-      file: custom, caption: m.message || '', formattingEntities: m.entities || [],
-      forceDocument: !!m.media.document, workers: 2, replyTo: j.destTopic || undefined,
-    });
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    const written = await withFloodRetry(
+      () => writeMediaFile(client, m, file, onProgress, fast),
+      j,
+      'download'
+    );
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch (e) {
+      throw downloadValidationError(m, size, null, 'disk', 'stat failed: ' + (e.code || 'unknown'));
+    }
+    if (!st.isFile()) throw downloadValidationError(m, size, st.size, 'disk', 'not a regular file');
+    if (!st.size) throw downloadValidationError(m, size, 0, 'disk', 'empty file');
+    if (st.size !== written) throw downloadValidationError(m, written, st.size, 'disk', 'writer byte count mismatch');
+    if (m.media?.document && size > 0 && st.size !== size) {
+      throw downloadValidationError(m, size, st.size, 'disk', 'document size mismatch');
+    }
+    return {
+      kind: 'path',
+      path: file,
+      dir,
+      name,
+      size: st.size,
+      caption: m.message || '',
+      entities: m.entities || [],
+      isDocument: !!m.media?.document,
+      msgId: m.id,
+    };
+  } catch (e) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (_) {}
+    throw e;
+  }
 }
 
-async function forwardBatch(c, j, srcInput, dstInput, dstKey, batch) {
-  const ids = batch.map((m) => m.id);
-  j.inflight = ids; save(j);
+function cleanupItem(item) {
+  if (item?.kind === 'path' && item.dir) {
+    try {
+      fs.rmSync(item.dir, { recursive: true, force: true });
+    } catch (_) {}
+  }
+}
+
+async function uploadOne(client, dst, item, j) {
+  const started = Date.now();
+  const record = trackProgress(j, 'upload');
+  const onProgress = (fraction) => {
+    const sent = record(Math.min(1, Math.max(0, Number(fraction) || 0)) * item.size);
+    const now = Date.now();
+    const elapsed = Math.max(1, (now - started) / 1000);
+    const speed = sent / elapsed;
+    j.progress = {
+      ...(j.progress || {}),
+      phase: 'upload',
+      msgId: item.msgId,
+      bytes: sent,
+      total: item.size,
+      speed,
+      note: `↑ ${item.name}`,
+    };
+    if (!j._lastProg || now - j._lastProg > 800) {
+      j._lastProg = now;
+      save(j);
+    }
+  };
+
+  let uploadDir;
   try {
-    await withFlood(j, 'fwd:' + dstKey, () => forwardIds(c, j, srcInput, dstInput, ids));
-    j.forwarded += ids.length; j.inflight = [];
-    j.cursor = Math.max(j.cursor || 0, ids[ids.length - 1]); // never re-send after a pause
-  } catch (e) {
-    const err = errorText(e);
-    if (e.stopped) { j.inflight = []; throw e; }
-    if (RESTRICTED.test(err) || DEFINITE.test(err) || e.longWait) { j.inflight = []; throw e; }
-    if (!j.fallback || !MEDIA_ERR.test(err)) throw e; // ambiguous: keep inflight for manual review
-    // Retry one by one; only messages that still fail with media errors are re-uploaded.
-    j.inflight = [];
-    for (const m of batch) {
-      if (j.status !== 'running') throw Object.assign(new Error('STOPPED'), { stopped: true });
-      j.inflight = [m.id];
-      try {
-        await withFlood(j, 'fwd:' + dstKey, () => forwardIds(c, j, srcInput, dstInput, [m.id]));
-        j.forwarded++;
-      } catch (e2) {
-        if (!MEDIA_ERR.test(errorText(e2))) throw e2;
-        await reupload(c, j, dstInput, m);
-        j.uploaded++;
+    let fileArg;
+    if (item.kind === 'buffer') {
+      if (!Buffer.isBuffer(item.buffer) || !item.buffer.length || item.buffer.length !== item.size) {
+        throw new Error('Invalid upload buffer');
       }
-      j.inflight = [];
-      j.cursor = Math.max(j.cursor || 0, m.id);
+      // GramJS may switch from buffer to path internally for larger files.
+      // Provide both valid inputs and keep the backing file until sendFile settles.
+      uploadDir = fs.mkdtempSync(path.join(root, 'upload-'));
+      const filePath = path.join(uploadDir, 'payload');
+      await fs.promises.writeFile(filePath, item.buffer, { mode: 0o600 });
+      fileArg = new CustomFile(item.name, item.size, filePath, item.buffer);
+    } else {
+      if (item.kind !== 'path' || !item.path) throw new Error('Missing upload path');
+      const st = fs.statSync(item.path);
+      if (!st.isFile() || !st.size || st.size !== item.size) throw new Error('Invalid upload file');
+      fileArg = new CustomFile(item.name, item.size, item.path);
+    }
+
+    await withFloodRetry(
+      () =>
+        client.sendFile(dst, {
+          file: fileArg,
+          caption: item.caption,
+          formattingEntities: item.entities,
+          forceDocument: item.isDocument,
+          workers: UL_WORKERS,
+          progressCallback: onProgress,
+        }),
+      j,
+      'upload'
+    );
+  } finally {
+    if (uploadDir) {
+      try { fs.rmSync(uploadDir, { recursive: true, force: true }); } catch (_) {}
     }
   }
-  save(j);
 }
 
-async function runRange(c, j, it, dst, dstInput, dstKey) {
-  const src = await resolveEntity(c, it.chat);
-  if (peerKey(src) === peerKey(dst) && !(j.destTopic && j.destTopic !== it.topic)) {
+async function runForward(j, session) {
+  const c = session.client;
+  await c.getDialogs({ limit: 150 });
+  const src = await c.getEntity(peer(j.source));
+  const target = await c.getEntity(peer(j.destination));
+  if (String(src.id) === String(target.id) && src.className === target.className) {
     throw new Error('Source and destination must differ');
   }
-  if (src.noforwards) throw new Error('Source has protected content');
-  const srcInput = await c.getInputEntity(src);
+  const dst = await c.getInputEntity(target);
 
-  let last = it.end;
-  if (last == null) {
-    const latest = await withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { limit: 1 }));
-    last = latest[0]?.id || 0;
+  if (src.noforwards && !j.forceReupload) {
+    throw new Error('Source has protected content — enable Re-upload mode');
   }
-  it.last = last; recomputeTotal(j); save(j);
 
-  const from = Math.max(it.start || 1, (j.cursor || 0) + 1);
-  if (from > last) return;
-  let prev = from - 1;
-
-  for await (const { msgs, hi } of chunks(c, j, src, from, last)) {
-    if (j.status !== 'running') break;
-    const batch = [];
-    let skipped = 0;
-    const span = hi - prev;
-    prev = hi;
-    for (const m of msgs) {
-      if (!m || m.className !== 'Message') { skipped++; continue; }
-      if (it.topic && !inTopic(m, it.topic)) { skipped++; continue; }
-      if (m.noforwards) { skipped++; j.protectedSkipped = (j.protectedSkipped || 0) + 1; continue; }
-      if (!j.types.includes(kind(m))) { skipped++; continue; }
-      batch.push(m);
-    }
-    for (let i = 0; i < batch.length; i += FWD) {
-      if (j.status !== 'running') break;
-      await forwardBatch(c, j, srcInput, dstInput, dstKey, batch.slice(i, i + FWD));
-    }
-    if (j.status !== 'running') break; // do not advance the checkpoint past unsent messages
-    j.skipped += skipped;
-    j.cursor = hi;
-    tick(j, span);
+  if (j.end === null) {
+    const latest = await c.getMessages(src, { limit: 1 });
+    j.end = latest[0]?.id || 0;
     save(j);
+  }
+
+  let batch = [];
+
+  async function flush() {
+    if (!batch.length) return;
+    const ids = batch.map((m) => m.id);
+    j.inflight = ids;
+    save(j);
+    try {
+      await withFloodRetry(
+        () => c.forwardMessages(dst, { messages: ids, fromPeer: src }),
+        j,
+        'forward'
+      );
+      j.forwarded += ids.length;
+    } catch (e) {
+      const err = errorText(e);
+      if (!j.fallback || !/FILE_REFERENCE_EXPIRED|MEDIA_EMPTY|MEDIA_INVALID/.test(err)) {
+        if (/FLOOD_WAIT|CHAT_WRITE_FORBIDDEN|CHAT_FORWARDS_RESTRICTED/.test(err)) {
+          j.inflight = [];
+          save(j);
+        }
+        throw e;
+      }
+      for (const m of batch) {
+        if (j.status !== 'running') break;
+        if (m.noforwards || src.noforwards) throw e;
+        if (!m.media?.document && !m.media?.photo) throw e;
+        const item = await downloadOne(c, m, j, !src.noforwards && !m.noforwards);
+        try {
+          await uploadOne(c, dst, item, j);
+          j.uploaded++;
+          j.cursor = m.id;
+          j.inflight = j.inflight.filter((id) => id !== m.id);
+          save(j);
+        } finally {
+          cleanupItem(item);
+        }
+      }
+    }
+    j.cursor = ids[ids.length - 1];
+    j.inflight = [];
+    batch = [];
+    j.progress = { ...(j.progress || {}), phase: 'forward', note: `Forwarded ${j.forwarded}` };
+    save(j);
+  }
+
+  for await (const m of c.iterMessages(src, {
+    reverse: true,
+    minId: Math.max(j.start - 1, j.cursor),
+    maxId: j.end + 1,
+  })) {
+    if (j.status !== 'running') break;
+    if (m.id < j.start || m.id > j.end) continue;
+    if (m.className !== 'Message' || m.noforwards || !j.types.includes(kind(m))) {
+      await flush();
+      j.skipped++;
+      j.cursor = m.id;
+      save(j);
+      continue;
+    }
+    batch.push(m);
+    if (batch.length >= FORWARD_BATCH) await flush();
+  }
+  if (j.status === 'running') {
+    await flush();
+    if (j.status === 'running') j.status = 'completed';
+  }
+}
+
+async function runReupload(j, session) {
+  const c = session.client;
+  await c.getDialogs({ limit: 150 });
+  const src = await c.getEntity(peer(j.source));
+  const target = await c.getEntity(peer(j.destination));
+  if (String(src.id) === String(target.id) && src.className === target.className) {
+    throw new Error('Source and destination must differ');
+  }
+  const dst = await c.getInputEntity(target);
+
+  if (j.end === null) {
+    const latest = await c.getMessages(src, { limit: 1 });
+    j.end = latest[0]?.id || 0;
+    save(j);
+  }
+
+  // Keep only a bounded number of downloads in flight. Attach rejection
+  // handlers at creation, not after an unrelated download finishes.
+  const pending = [];
+  let scanned = 0;
+  async function prepare(m) {
+    if (j.status !== 'running') throw new Error('Job paused or cancelled');
+    if (m.className !== 'Message' || !j.types.includes(kind(m))) {
+      return { skip: true, msgId: m.id };
+    }
+    if (!m.media?.document && !m.media?.photo) {
+      return { textOnly: true, caption: m.message || '', entities: m.entities || [], msgId: m.id };
+    }
+    try {
+      return await downloadOne(c, m, j, !src.noforwards && !m.noforwards);
+    } catch (e) {
+      const f = e?.transferFailure;
+      const retryable = f?.stage === 'download-validation' &&
+        f.actualBytes != null && f.expectedBytes != null && f.actualBytes < f.expectedBytes;
+      if (src.noforwards || m.noforwards || !retryable || j.status !== 'running') throw e;
+      await sleep(1500);
+      if (j.status !== 'running') throw new Error('Job paused or cancelled');
+      return downloadOne(c, m, j, false); // one unrestricted retry uses the standard downloader
+    }
+  }
+
+  function enqueue(m) {
+    pending.push(prepare(m).then(item => ({ item }), error => ({ error, msgId: m.id })));
+  }
+
+  async function consume() {
+    const result = await pending.shift();
+    if (result.error) {
+      const e = result.error instanceof Error ? result.error : new Error(errorText(result.error));
+      if (!e.transferFailure) e.transferFailure = { stage: 'prepare', msgId: result.msgId };
+      throw e;
+    }
+    const item = result.item;
+    try {
+      if (j.status !== 'running') throw new Error('Job paused or cancelled');
+      if (item.skip) {
+        j.skipped++;
+      } else {
+        j.inflight = [item.msgId];
+        save(j);
+        if (item.textOnly) {
+          await withFloodRetry(() => c.sendMessage(dst, {
+            message: item.caption || ' ',
+            formattingEntities: item.entities,
+          }), j, 'sendText');
+          j.forwarded++;
+        } else {
+          await uploadOne(c, dst, item, j);
+          j.uploaded++;
+        }
+        j.inflight = [];
+      }
+      j.cursor = item.msgId;
+      j._lastProg = Date.now();
+      save(j);
+    } finally {
+      cleanupItem(item);
+    }
+  }
+
+  try {
+    for await (const m of c.iterMessages(src, {
+      reverse: true,
+      minId: Math.max(j.start - 1, j.cursor),
+      maxId: j.end + 1,
+    })) {
+      if (j.status !== 'running') break;
+      if (m.id < j.start || m.id > j.end) continue;
+      scanned++;
+      enqueue(m);
+      if (pending.length >= PARALLEL_FILES) await consume();
+    }
+    while (pending.length && j.status === 'running') await consume();
+    if (j.status === 'running') {
+      j.status = 'completed';
+      j.progress = {
+        phase: 'done', note: 'Completed',
+        done: j.uploaded + j.forwarded, scanned,
+      };
+    }
+  } finally {
+    // Finish/clean any already-started downloads before releasing the job lock.
+    for (const result of await Promise.all(pending)) cleanupItem(result.item);
   }
 }
 
 async function run(j, session) {
-  active.add(j.id);
-  j.status = 'running'; j.error = ''; j.note = '';
-  j.runStart = Date.now(); j.lastTick = j.runStart; j.rate = 0;
-  j.startedAt = j.startedAt || j.runStart;
+  if (running.size && !running.has(j.id)) throw new Error('Another clone is running; pause it first');
+  running.add(j.id);
+  j.status = 'running';
+  j.error = '';
+  j.failure = null;
+  j.progress = { phase: 'start', note: 'Starting…' };
+  j.metrics = null;
+  rateWindows.set(j, { start: Date.now(), download: 0, upload: 0 });
+  j._lastProg = Date.now();
   save(j);
-  const c = session.client;
+
   try {
-    await c.getDialogs({ limit: 150 }); // warm the entity cache (private /c/ links need it)
-    const dst = await resolveEntity(c, j.destination);
-    const dstInput = await c.getInputEntity(dst);
-    const dstKey = j.destination === 'me' ? 'me' : peerKey(dst);
-    for (; j.rangeIdx < j.items.length && j.status === 'running'; j.rangeIdx++) {
-      await runRange(c, j, j.items[j.rangeIdx], dst, dstInput, dstKey);
-      if (j.status !== 'running') break;
-      j.cursor = 0;
+    if (j.forceReupload || j.mode === 'reupload') {
+      await runReupload(j, session);
+    } else {
+      await runForward(j, session);
     }
-    if (j.status === 'running') { j.status = 'completed'; j.eta = 0; j.finishedAt = Date.now(); }
   } catch (e) {
-    if (e.stopped) { /* paused or cancelled by the user */ }
-    else {
-      j.error = e.longWait ? `Telegram asked to wait ${e.longWait}s. Resume later.` : errorText(e);
-      if (j.status !== 'cancelled') j.status = RESTRICTED.test(j.error) || /protected content/i.test(j.error) ? 'blocked' : 'paused';
+    j.error = errorText(e);
+    if (e?.transferFailure) {
+      j.failure = e.transferFailure;
+    } else if (j.inflight?.length) {
+      j.failure = { stage: 'send', msgIds: [...j.inflight] };
+    }
+    // Do not log captions, file paths, account data or session credentials.
+    if (j.failure) console.warn('[clone] transfer stopped', JSON.stringify(j.failure));
+    if (j.inflight?.length && /FLOOD_WAIT|CHAT_WRITE_FORBIDDEN|CHAT_FORWARDS_RESTRICTED/.test(j.error)) {
+      // keep checkpoint
+    }
+    if (j.status !== 'cancelled') {
+      j.status = /protected content|CHAT_FORWARDS_RESTRICTED|noforwards/i.test(j.error)
+        ? 'blocked'
+        : 'paused';
     }
   } finally {
-    active.delete(j.id);
+    running.delete(j.id);
+    rateWindows.delete(j);
+    j.progress = { ...(j.progress || {}), phase: j.status };
     save(j);
-    pump();
   }
-}
-
-// Scheduler: up to MAX_JOBS in parallel globally, PER_USER per account.
-function pump() {
-  for (const j of jobs.values()) {
-    if (active.size >= MAX_JOBS) return;
-    if (j.status !== 'queued' || active.has(j.id)) continue;
-    const mine = [...active].filter((id) => jobs.get(id)?.owner === j.owner).length;
-    if (mine >= PER_USER) continue;
-    const s = sessions.get(j.id);
-    if (!s) { j.status = 'paused'; j.error = 'Session expired, resume from the app'; save(j); continue; }
-    run(j, s).catch(console.error);
-  }
-}
-
-function sanitizeTypes(t) {
-  const types = ALL_TYPES.filter((x) => Array.isArray(t) && t.includes(x));
-  if (!types.length) throw new Error('Select content types');
-  return types;
-}
-
-function buildItems(b) {
-  if (typeof b.links === 'string' && b.links.trim()) {
-    const { items, errors } = parsePlaylist(b.links);
-    if (errors.length) throw new Error(errors.slice(0, 3).join('; '));
-    if (!items.length) throw new Error('No valid links');
-    return items.map((i) => ({ chat: i.chat, topic: i.topic || null, start: i.start, end: i.end }));
-  }
-  if (Array.isArray(b.items) && b.items.length) {
-    return b.items.map((i) => {
-      const r = parseRef(i.chat);
-      const start = i.start ? Number(i.start) : null;
-      const end = i.end ? Number(i.end) : null;
-      for (const v of [start, end]) if (v !== null && (!Number.isSafeInteger(v) || v < 1 || v > MAX_ID)) throw new Error('Invalid message ID');
-      if (start && end && end < start) throw new Error('End must be at least start');
-      return { chat: r.chat, topic: i.topic ? Number(i.topic) : r.topic, start, end };
-    });
-  }
-  // v1 payload
-  const source = String(b.source || '');
-  if (!/^-?\d+$/.test(source)) throw new Error('Select a source chat');
-  const start = b.start ? Number(b.start) : null;
-  const end = b.end ? Number(b.end) : null;
-  if (end !== null && start !== null && end < start) throw new Error('End must be at least start');
-  return [{ chat: source, topic: null, start, end }];
 }
 
 module.exports = function register(app, auth) {
@@ -364,68 +647,127 @@ module.exports = function register(app, auth) {
   const owner = (req) => String(req.tgSession.user.id);
 
   app.get('/api/clone/jobs', auth, (req, res) => {
-    res.json({ jobs: [...jobs.values()].filter((j) => j.owner === owner(req)), limits: { maxJobs: MAX_JOBS, perUser: PER_USER } });
-  });
-
-  // Paste a t.me link / @username / chat id -> resolved chat (title, id, topic, message range).
-  app.post('/api/clone/resolve', auth, async (req, res) => {
-    try {
-      const line = String(req.body.input || '').trim();
-      let ref;
-      if (/\s-\s/.test(line)) ref = parseLine(line); else { const r = parseRef(line); ref = { chat: r.chat, topic: r.topic, start: r.msgId, end: r.msgId }; }
-      const c = req.tgSession.client;
-      await c.getDialogs({ limit: 150 });
-      const ent = await resolveEntity(c, ref.chat);
-      res.json({
-        chat: String(utils.getPeerId(ent)),
-        title: ent.title || [ent.firstName, ent.lastName].filter(Boolean).join(' ') || ent.username || String(ent.id),
-        protected: !!ent.noforwards,
-        forum: !!ent.forum,
-        topic: ref.topic, start: ref.start, end: ref.end,
-      });
-    } catch (e) { res.status(400).json({ error: errorText(e) }); }
+    res.json({
+      jobs: [...jobs.values()].filter((j) => j.owner === owner(req)).map(j => ({
+        ...j,
+        progressAgeSec: j.status === 'running' && j._lastProg ? Math.max(0, Math.floor((Date.now() - j._lastProg) / 1000)) : null,
+      })),
+      limits: {
+        parallel: PARALLEL_FILES,
+        inmemMb: Math.round(INMEM_THRESHOLD / 1024 / 1024),
+        maxFileMb: MAX_FILE_MB,
+        forwardBatch: FORWARD_BATCH,
+        dlWorkers: null, // not exposed by GramJS downloadMedia
+        unrestrictedFast: FAST_UNRESTRICTED,
+        ulWorkers: UL_WORKERS,
+      },
+    });
   });
 
   app.post('/api/clone/jobs', auth, (req, res) => {
     try {
-      const b = req.body || {};
-      if (b.authorized !== true) throw new Error('Confirm permission to copy content');
-      const items = buildItems(b);
-      const destination = String(b.destination || 'me');
-      if (!(destination === 'me' || /^-?\d+$/.test(destination) || /^@[A-Za-z][A-Za-z0-9_]{3,}$/.test(destination))) throw new Error('Invalid destination');
-      const destTopic = b.destTopic ? Number(b.destTopic) : null;
-      if (destTopic !== null && (!Number.isSafeInteger(destTopic) || destTopic < 1)) throw new Error('Invalid destination topic');
-      const types = sanitizeTypes(b.types);
-      const sig = JSON.stringify([items, destination, destTopic, types]);
-      if ([...jobs.values()].some((j) => j.owner === owner(req) && ['running', 'queued', 'paused', 'blocked'].includes(j.status) && j.sig === sig)) {
-        throw new Error('Matching job already exists; review or delete it first');
+      if (running.size) throw new Error('Another clone is running');
+      const b = req.body;
+      const source = String(b.source);
+      const destination = String(b.destination);
+      if (
+        !/^-?\d+$/.test(source) ||
+        !(/^-?\d+$/.test(destination) || destination === 'me') ||
+        source === destination ||
+        (destination === 'me' && source === owner(req))
+      ) {
+        throw new Error('Select different source and destination chats');
       }
+      if (b.authorized !== true) throw new Error('Confirm permission to copy content');
+
+      const start = b.start ? parseId(b.start) : 1;
+      const end = b.end ? parseId(b.end) : null;
+      if (end !== null && end < start) throw new Error('End must be at least start');
+
+      const types = ['photo', 'video', 'audio', 'pdf', 'document', 'text', 'other'].filter(
+        (t) => Array.isArray(b.types) && b.types.includes(t)
+      );
+      if (!types.length) throw new Error('Select content types');
+
+      const forceReupload = b.forceReupload === true || b.mode === 'reupload';
+      const mode = forceReupload ? 'reupload' : 'forward';
+
+      const dup = [...jobs.values()].some(
+        (j) =>
+          j.owner === owner(req) &&
+          j.source === source &&
+          j.destination === destination &&
+          j.start === start &&
+          (j.requestedEnd ?? null) === end &&
+          JSON.stringify(j.types) === JSON.stringify(types) &&
+          j.mode === mode &&
+          ['running', 'queued', 'paused', 'blocked'].includes(j.status)
+      );
+      if (dup) throw new Error('Matching job already exists; review or delete it first');
+
       const j = {
-        id: crypto.randomUUID(), owner: owner(req), sig, items, rangeIdx: 0,
-        destination, destTopic, types,
-        dropAuthor: b.dropAuthor !== false, fallback: b.fallback === true,
-        cursor: 0, done: 0, total: 0, forwarded: 0, uploaded: 0, skipped: 0, failed: 0,
-        inflight: [], status: 'queued', createdAt: Date.now(),
+        requestedEnd: end,
+        id: crypto.randomUUID(),
+        owner: owner(req),
+        source,
+        destination,
+        start,
+        end,
+        types,
+        fallback: b.fallback === true,
+        forceReupload,
+        mode,
+        cursor: start - 1,
+        forwarded: 0,
+        uploaded: 0,
+        skipped: 0,
+        inflight: [],
+        status: 'queued',
+        createdAt: Date.now(),
+        progress: { phase: 'queued', note: 'Queued' },
       };
-      recomputeTotal(j);
-      jobs.set(j.id, j); sessions.set(j.id, req.tgSession); save(j); pump();
+      jobs.set(j.id, j);
+      save(j);
+      run(j, req.tgSession).catch(console.error);
       res.json({ job: j });
-    } catch (e) { res.status(400).json({ error: errorText(e) }); }
+    } catch (e) {
+      res.status(400).json({ error: errorText(e) });
+    }
   });
 
   app.post('/api/clone/jobs/:id/:action', auth, (req, res) => {
     const j = jobs.get(req.params.id);
     if (!j || j.owner !== owner(req)) return res.status(404).json({ error: 'Job not found' });
-    const a = req.params.action;
-    if (a === 'cancel' && ['running', 'paused', 'blocked', 'queued'].includes(j.status)) { j.status = 'cancelled'; save(j); pump(); return res.json({ job: j }); }
-    if (a === 'delete' && !active.has(j.id)) { try { fs.unlinkSync(path.join(root, j.id + '.json')); } catch (e) {} jobs.delete(j.id); sessions.delete(j.id); return res.json({ ok: true }); }
-    if (a === 'pause' && (j.status === 'running' || j.status === 'queued')) { j.status = 'paused'; save(j); return res.json({ job: j }); }
-    if (a === 'resume' && j.status === 'paused' && !active.has(j.id) && (!j.inflight.length || req.body?.force === true)) {
-      j.inflight = []; j.status = 'queued'; j.error = ''; sessions.set(j.id, req.tgSession); save(j); pump();
+
+    if (req.params.action === 'cancel' && ['running', 'paused', 'blocked', 'queued'].includes(j.status)) {
+      j.status = 'cancelled';
+      save(j);
       return res.json({ job: j });
     }
-    return res.status(409).json({ error: j.inflight?.length ? 'Uncertain delivery: review the destination, then resume with confirmation' : 'Action unavailable' });
+    if (req.params.action === 'delete' && !running.has(j.id)) {
+      try {
+        fs.unlinkSync(path.join(root, j.id + '.json'));
+      } catch (_) {}
+      jobs.delete(j.id);
+      return res.json({ ok: true });
+    }
+    if (req.params.action === 'pause' && j.status === 'running') {
+      j.status = 'paused';
+      save(j);
+    } else if (
+      req.params.action === 'resume' &&
+      j.status === 'paused' &&
+      !running.size &&
+      !(j.inflight && j.inflight.length)
+    ) {
+      run(j, req.tgSession).catch(console.error);
+    } else {
+      return res.status(409).json({
+        error: j.inflight?.length
+          ? 'Uncertain delivery: review destination before creating a new range'
+          : 'Action unavailable',
+      });
+    }
+    res.json({ job: j });
   });
 };
-
-module.exports.__test = { kind, inTopic, floodSeconds, chunks, forwardBatch, runRange, recomputeTotal, jobs };
