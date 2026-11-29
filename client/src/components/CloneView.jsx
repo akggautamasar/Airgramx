@@ -52,15 +52,19 @@ export default function CloneView({ chats, selectedChat, onClose }) {
   const title = (id) => (id === 'me' ? 'Saved Messages' : chats.find((c) => String(c.id) === String(id))?.title || id);
 
   const start_ = () => {
-    const base = { destination, destTopic: destTopic || null, types, dropAuthor, fallback, authorized };
-    if (inputMode === 'links') return act('/api/clone/jobs', { ...base, links });
+    // The current single-chat backend accepts source/start/end, not a v2 items array.
+    // Do not silently expand a topic or playlist into a whole-chat transfer.
+    if (inputMode === 'links' || topic || destTopic) {
+      setError('The installed backend supports single-chat transfers without topic IDs. Use Pick chat and leave topic IDs empty.');
+      return;
+    }
     return act('/api/clone/jobs', {
-      ...base,
-      items: [{
-        chat: source, topic: topic || null,
-        start: mode === 'all' ? null : idFromLink(start),
-        end: mode === 'range' ? idFromLink(end) : null,
-      }],
+      source: String(source),
+      destination: String(destination),
+      start: mode === 'all' ? null : idFromLink(start),
+      end: mode === 'range' ? idFromLink(end) : null,
+      types, fallback, authorized,
+      mode: 'forward',
     });
   };
 
@@ -69,7 +73,7 @@ export default function CloneView({ chats, selectedChat, onClose }) {
 
   const jobTitle = (j) => {
     const first = j.items?.[0];
-    const name = title(first?.chat);
+    const name = title(first?.chat ?? j.source);
     return `${name}${j.items?.length > 1 ? ` +${j.items.length - 1} more` : ''} → ${title(j.destination)}`;
   };
 
