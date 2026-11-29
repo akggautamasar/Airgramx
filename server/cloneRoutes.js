@@ -33,6 +33,7 @@ const PER_USER = Math.max(1, Number(process.env.CLONE_PER_USER || 1));
 const PREFETCH = Math.max(1, Number(process.env.CLONE_PREFETCH || 3));
 const MAX_AUTO_WAIT = Number(process.env.CLONE_MAX_AUTO_WAIT || 300); // seconds
 const REUPLOAD_PARALLEL = Math.max(1, Math.min(4, Math.floor(Number(process.env.CLONE_REUPLOAD_PARALLEL) || 3)));
+const RECOVERY_RETRIES = Math.max(0, Math.min(3, Number(process.env.CLONE_RECOVERY_RETRIES ?? 2) || 0));
 const FETCH = 200;   // ids per getMessages call
 const FWD = 100;     // Telegram hard limit per forwardMessages call
 const ALL_TYPES = ['photo', 'video', 'audio', 'pdf', 'document', 'text', 'other'];
@@ -47,7 +48,7 @@ const RESTRICTED = /CHAT_FORWARDS_RESTRICTED|protected content/i;
 const MEDIA_ERR = /FILE_REFERENCE_EXPIRED|MEDIA_EMPTY|MEDIA_INVALID/;
 const DEFINITE = /CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|USER_BANNED_IN_CHANNEL|PEER_ID_INVALID|MESSAGE_ID_INVALID|TOPIC_CLOSED|TOPIC_DELETED|CHANNEL_PRIVATE|CHAT_SEND_.*FORBIDDEN/;
 
-const errorText = (e) => String(e.errorMessage || e.message || e);
+const errorText = (e) => String(e?.errorMessage || e?.message || e);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function save(j) {
@@ -66,7 +67,11 @@ function load() {
         j.items = [{ chat: j.source, topic: null, start: j.start, end: j.requestedEnd ?? null, last: j.end }];
         j.rangeIdx = 0; j.done = j.done || 0; j.failed = j.failed || 0; j.dropAuthor = true; j.destTopic = null;
       }
-      if (j.status === 'running' || j.status === 'queued') j.status = 'paused';
+      if (j.status === 'running' || j.status === 'queued') {
+        j.status = 'paused';
+        j.recoverOnLogin = !j.inflight?.length;
+        j.note = j.recoverOnLogin ? 'Waiting for authenticated reconnect to resume from checkpoint' : 'Delivery uncertain; review destination before retrying';
+      }
       jobs.set(j.id, j);
     } catch (e) { console.error('Clone checkpoint unreadable', f); }
   }
@@ -124,6 +129,25 @@ async function withFlood(j, key, fn) {
   }
 }
 
+// Only retry operations that cannot send a message. A timeout during send is ambiguous.
+function retryableRead(e) {
+  if (e?.stopped || RESTRICTED.test(errorText(e))) return false;
+  return /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|TIMEOUT|Timed out|Not connected|Connection closed|Disconnected|Incomplete media download|FILE_REFERENCE_EXPIRED/i.test(errorText(e) + ' ' + (e?.code || ''));
+}
+async function retryRead(j, fn, wait = waitRunning) {
+  for (let attempt = 0; ; attempt++) {
+    ensureRunning(j);
+    try { return await fn(); }
+    catch (e) {
+      if (attempt >= RECOVERY_RETRIES || !retryableRead(e) || j.status !== 'running') throw e;
+      j.note = 'Retrying read from checkpoint (' + (attempt + 1) + '/' + RECOVERY_RETRIES + ')';
+      save(j);
+      await wait(j, 1500 * 2 ** attempt);
+      ensureRunning(j);
+    }
+  }
+}
+
 const peerOf = (id) => (id === 'me' ? 'me' : /^-?\d+$/.test(String(id)) ? bigInt(String(id)) : String(id));
 
 async function resolveEntity(c, ref) {
@@ -164,7 +188,7 @@ async function* chunks(c, j, src, from, to) {
     if (next > to) return;
     const hi = Math.min(next + FETCH - 1, to);
     const ids = Array.from({ length: hi - next + 1 }, (_, i) => next + i);
-    const p = withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { ids }));
+    const p = retryRead(j, () => withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { ids })));
     p.catch(() => {}); // avoid unhandled rejection if the job stops early
     queue.push({ hi, p });
     next = hi + 1;
@@ -260,7 +284,7 @@ async function sendPrepared(c, j, dstInput, item) {
   });
 }
 async function reupload(c, j, dstInput, m) {
-  const item = await prepareMedia(c, j, m);
+  const item = await retryRead(j, () => prepareMedia(c, j, m));
   try { await sendPrepared(c, j, dstInput, item); } finally { cleanup(item); }
 }
 // Prepare at most REUPLOAD_PARALLEL files together; commit sends in message order.
@@ -268,7 +292,7 @@ async function reupload(c, j, dstInput, m) {
 async function reuploadGroup(c, j, dstInput, batch) {
   const pending = batch.map(m => (
     m.media?.document || m.media?.photo
-      ? prepareMedia(c, j, m)
+      ? retryRead(j, () => prepareMedia(c, j, m))
       : Promise.resolve({ m, textOnly: true })
   ).then(item => ({ item }), error => ({ error })));
   try {
@@ -278,15 +302,23 @@ async function reuploadGroup(c, j, dstInput, batch) {
       ensureRunning(j);
       const item = result.item, m = item.m;
       if (m.noforwards) throw new Error('Protected content');
+      // Do not submit a blank or unsupported non-file message.
+      if (item.textOnly && ((m.media && m.media.className !== 'MessageMediaWebPage') || !String(m.message || '').trim())) {
+        j.skipped++; j.cursor = m.id; save(j); continue;
+      }
       j.inflight = [m.id]; save(j);
-      if (item.textOnly) {
-        if (m.media && m.media.className !== 'MessageMediaWebPage') {
-          j.skipped++; j.inflight = []; j.cursor = m.id; save(j); continue;
+      try {
+        if (item.textOnly) {
+          await c.sendMessage(dstInput, { message: m.message, formattingEntities: m.entities || [], replyTo: j.destTopic || undefined });
+          j.forwarded++;
+        } else {
+          await sendPrepared(c, j, dstInput, item); j.uploaded++;
         }
-        await c.sendMessage(dstInput, { message: m.message || ' ', formattingEntities: m.entities || [], replyTo: j.destTopic || undefined });
-        j.forwarded++;
-      } else {
-        await sendPrepared(c, j, dstInput, item); j.uploaded++;
+      } catch (e) {
+        // Explicit empty-message rejection means Telegram did not accept this send.
+        // Keep the checkpoint and allow manual retry; never skip nonempty media.
+        if (/^MESSAGE_EMPTY$/.test(errorText(e))) { j.inflight = []; save(j); }
+        throw e;
       }
       j.inflight = []; j.cursor = m.id; save(j);
       cleanup(item); item.dir = null;
@@ -334,9 +366,9 @@ async function runRange(c, j, it, dst, dstInput, dstKey) {
   if (src.noforwards) throw new Error('Source has protected content');
   const srcInput = await c.getInputEntity(src);
 
-  let last = it.end;
+  let last = it.last ?? it.end;
   if (last == null) {
-    const latest = await withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { limit: 1 }));
+    const latest = await retryRead(j, () => withFlood(j, 'fetch:' + peerKey(src), () => c.getMessages(src, { limit: 1 })));
     last = latest[0]?.id || 0;
   }
   it.last = last; recomputeTotal(j); save(j);
@@ -375,14 +407,14 @@ async function runRange(c, j, it, dst, dstInput, dstKey) {
 
 async function run(j, session) {
   active.add(j.id);
-  j.status = 'running'; j.error = ''; j.note = '';
+  j.status = 'running'; j.error = ''; j.note = ''; j.recoverOnLogin = false;
   j.runStart = Date.now(); j.lastTick = j.runStart; j.rate = 0;
   j.metrics = null; j.fileProgress = null; payloadWindows.delete(j);
   j.startedAt = j.startedAt || j.runStart;
   save(j);
   const c = session.client;
   try {
-    await c.getDialogs({ limit: 150 }); // warm the entity cache (private /c/ links need it)
+    await retryRead(j, () => c.getDialogs({ limit: 150 })); // warm the entity cache
     const dst = await resolveEntity(c, j.destination);
     const dstInput = await c.getInputEntity(dst);
     const dstKey = j.destination === 'me' ? 'me' : peerKey(dst);
@@ -456,6 +488,15 @@ module.exports = function register(app, auth) {
   const owner = (req) => String(req.tgSession.user.id);
 
   app.get('/api/clone/jobs', auth, (req, res) => {
+    // A server restart loses in-memory Telegram sessions. Resume only after the
+    // owning user reconnects, and only if there is no uncertain outgoing send.
+    for (const j of jobs.values()) {
+      if (j.owner === owner(req) && j.status === 'paused' && j.recoverOnLogin && !j.inflight?.length && !active.has(j.id)) {
+        j.recoverOnLogin = false; j.status = 'queued';
+        sessions.set(j.id, req.tgSession); save(j);
+      }
+    }
+    pump();
     res.json({ jobs: [...jobs.values()].filter((j) => j.owner === owner(req)), limits: { maxJobs: MAX_JOBS, perUser: PER_USER, reuploadParallel: REUPLOAD_PARALLEL } });
   });
 
@@ -510,15 +551,15 @@ module.exports = function register(app, auth) {
     const j = jobs.get(req.params.id);
     if (!j || j.owner !== owner(req)) return res.status(404).json({ error: 'Job not found' });
     const a = req.params.action;
-    if (a === 'cancel' && ['running', 'paused', 'blocked', 'queued'].includes(j.status)) { j.status = 'cancelled'; save(j); pump(); return res.json({ job: j }); }
+    if (a === 'cancel' && ['running', 'paused', 'blocked', 'queued'].includes(j.status)) { j.status = 'cancelled'; j.recoverOnLogin = false; save(j); pump(); return res.json({ job: j }); }
     if (a === 'delete' && !active.has(j.id)) { try { fs.unlinkSync(path.join(root, j.id + '.json')); } catch (e) {} jobs.delete(j.id); sessions.delete(j.id); return res.json({ ok: true }); }
-    if (a === 'pause' && (j.status === 'running' || j.status === 'queued')) { j.status = 'paused'; save(j); return res.json({ job: j }); }
+    if (a === 'pause' && (j.status === 'running' || j.status === 'queued')) { j.status = 'paused'; j.recoverOnLogin = false; save(j); return res.json({ job: j }); }
     if (a === 'resume' && j.status === 'paused' && !active.has(j.id) && (!j.inflight.length || req.body?.force === true)) {
-      j.inflight = []; j.status = 'queued'; j.error = ''; sessions.set(j.id, req.tgSession); save(j); pump();
+      j.inflight = []; j.recoverOnLogin = false; j.status = 'queued'; j.error = ''; sessions.set(j.id, req.tgSession); save(j); pump();
       return res.json({ job: j });
     }
     return res.status(409).json({ error: j.inflight?.length ? 'Uncertain delivery: review the destination, then resume with confirmation' : 'Action unavailable' });
   });
 };
 
-module.exports.__test = { kind, inTopic, floodSeconds, chunks, forwardBatch, runRange, recomputeTotal, jobs, prepareMedia, reuploadGroup, buildItems };
+module.exports.__test = { kind, inTopic, floodSeconds, chunks, forwardBatch, runRange, recomputeTotal, jobs, prepareMedia, reuploadGroup, buildItems, retryRead, retryableRead, load };
